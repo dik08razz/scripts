@@ -1,0 +1,131 @@
+#!/bin/bash
+
+# Налаштування гібернації: swap-файл на диску + resume в initramfs + параметри ядра (GRUB)
+# + (необов'язково) затримка для режиму "Standby, then hibernate".
+# Виконувати виключно в Root:  sudo ./hibernate [РОЗМІР] [ЗАТРИМКА]
+#   РОЗМІР    - розмір swap-файлу, напр. 16G (за замовчуванням: обсяг RAM, округлений угору до ГіБ)
+#   ЗАТРИМКА  - HibernateDelaySec для suspend-then-hibernate, напр. 2h (якщо не вказано - скрипт запитає)
+# zram лишається основним swap (вищий пріоритет), swap-файл використовується для гібернації.
+
+set -euo pipefail
+
+SWAPFILE=/swapfile
+MKINITCPIO=/etc/mkinitcpio.conf
+GRUB=/etc/default/grub
+SLEEPCONF=/etc/systemd/sleep.conf.d/hibernate.conf
+
+if [[ $EUID -ne 0 ]]; then
+    printf "Запустіть від root: sudo %s\n" "$0" >&2
+    exit 1
+fi
+
+if ! command -v grub-mkconfig >/dev/null || [[ ! -f $GRUB ]]; then
+    printf "GRUB не знайдено (%s / grub-mkconfig)\n" "$GRUB" >&2
+    exit 1
+fi
+
+ram_gib=$(awk '/MemTotal/ {print int(($2 + 1048575) / 1048576)}' /proc/meminfo)
+SIZE=${1:-${ram_gib}G}
+DELAY=${2:-}
+STAMP=$(date +%Y%m%d-%H%M%S)
+
+## Питання: через скільки часу сну переводити систему в гібернацію
+# Питаємо лише якщо затримку не передано другим аргументом.
+# Відповідь перевіряється через systemd-analyze timespan; число без одиниць - це хвилини.
+# Порожня відповідь - не задавати (systemd сам вирахує момент за розрядом батареї).
+if [[ -z $DELAY ]]; then
+    # Поточне значення, якщо скрипт уже запускали
+    current=$(grep -oP '^HibernateDelaySec=\K.*' "$SLEEPCONF" 2>/dev/null || true)
+    printf "Через скільки часу сну переводити систему в гібернацію?\n"
+    printf "  Приклади: 30 (хвилин), 45min, 1h, 2h30min. Enter - не задавати%s.\n" \
+        "${current:+ (лишити поточне: $current)}"
+    while true; do
+        read -rp "Затримка: " answer </dev/tty
+        answer=${answer// /}                          # прибрати пробіли
+        if [[ -z $answer ]]; then
+            DELAY=$current                            # порожньо - лишаємо як було
+            break
+        fi
+        [[ $answer =~ ^[0-9]+$ ]] && answer="${answer}min"   # просте число = хвилини
+        if systemd-analyze timespan "$answer" &>/dev/null && [[ ! $answer =~ ^0+(min)?$ ]]; then
+            DELAY=$answer
+            break
+        fi
+        printf "  Не розумію \"%s\", спробуйте ще раз (напр. 90, 1h, 2h30min)\n" "$answer"
+    done
+    printf "  гібернація: %s\n\n" "${DELAY:-не задано (автоматично за батареєю)}"
+fi
+
+backup() { if [[ -f $1 ]]; then cp -a "$1" "$1.bak-$STAMP"; printf "  резервна копія: %s.bak-%s\n" "$1" "$STAMP"; fi; }
+
+## 1. Swap-файл
+printf "1. Swap-файл %s (%s)...\n" "$SWAPFILE" "$SIZE"
+if swapon --show=NAME --noheadings | grep -qx "$SWAPFILE"; then
+    printf "  вже активний, пропускаю створення\n"
+else
+    if [[ -e $SWAPFILE ]]; then
+        printf "  %s вже існує, але не активний - перестворюю\n" "$SWAPFILE"
+        rm -f "$SWAPFILE"
+    fi
+    mkswap --file "$SWAPFILE" --size "$SIZE"
+    swapon --priority 0 "$SWAPFILE"
+fi
+
+if ! grep -qE "^[[:space:]]*$SWAPFILE[[:space:]]" /etc/fstab; then
+    backup /etc/fstab
+    printf "\n# Swap-файл для гібернації (zram має вищий пріоритет)\n%s none swap defaults,pri=0 0 0\n" "$SWAPFILE" >> /etc/fstab
+    printf "  додано в /etc/fstab\n"
+fi
+
+## 2. Параметри resume
+UUID=$(findmnt -no UUID -T "$SWAPFILE")
+OFFSET=$(filefrag -v "$SWAPFILE" | awk '$1 == "0:" {sub(/\.\.$/, "", $4); print $4; exit}')
+if [[ -z $UUID || -z $OFFSET ]]; then
+    printf "Не вдалося визначити UUID (%s) або resume_offset (%s)\n" "$UUID" "$OFFSET" >&2
+    exit 1
+fi
+RESUME="resume=UUID=$UUID resume_offset=$OFFSET"
+printf "2. Параметри ядра: %s\n" "$RESUME"
+
+# Прибирає старі resume=/resume_offset= і додає нові
+fix_params() { sed -E 's/ ?resume(_offset)?=[^ "]*//g' | sed -E "s|\"\$| $RESUME\"|"; }
+
+backup "$GRUB"
+line=$(grep -E '^GRUB_CMDLINE_LINUX_DEFAULT=' "$GRUB" | fix_params)
+sed -i "s|^GRUB_CMDLINE_LINUX_DEFAULT=.*|$line|" "$GRUB"
+grub-mkconfig -o /boot/grub/grub.cfg
+printf "  оновлено GRUB: %s\n" "$line"
+
+## 3. Хук resume в initramfs
+printf "3. Хук resume у %s...\n" "$MKINITCPIO"
+if grep -qE '^HOOKS=.*\bsystemd\b' "$MKINITCPIO"; then
+    printf "  initramfs на systemd - resume працює без окремого хука\n"
+elif grep -qE '^HOOKS=.*\bresume\b' "$MKINITCPIO"; then
+    printf "  хук resume вже є\n"
+else
+    backup "$MKINITCPIO"
+    sed -E -i '/^HOOKS=/ s/\bfilesystems\b/filesystems resume/' "$MKINITCPIO"
+    grep -qE '^HOOKS=.*\bresume\b' "$MKINITCPIO" || { printf "Не вдалося додати хук resume\n" >&2; exit 1; }
+    printf "  додано: %s\n" "$(grep -E '^HOOKS=' "$MKINITCPIO")"
+fi
+mkinitcpio -P
+
+## 4. Затримка для "Standby, then hibernate"
+if [[ -n $DELAY ]]; then
+    printf "4. HibernateDelaySec=%s у %s\n" "$DELAY" "$SLEEPCONF"
+    mkdir -p "$(dirname "$SLEEPCONF")"
+    printf "[Sleep]\nHibernateDelaySec=%s\n" "$DELAY" > "$SLEEPCONF"
+fi
+
+printf "\nГотово.\n"
+swapon --show
+printf "\nДалі:\n"
+printf "  1. Перезавантажтеся.\n"
+printf "  2. Перевірте: busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager CanHibernate  (має бути \"yes\")\n"
+printf "  3. Спробуйте: systemctl hibernate\n"
+printf "  4. Для автоматичного переходу: Параметри системи -> Керування живленням ->\n"
+printf "     \"При присиплянні увійти:\" -> \"Призупиняти, потім присипляти\" (окремо для мережі, батареї і низького заряду)\n"
+printf "     (пункт з'являється лише після перезавантаження, коли гібернація вже доступна)\n"
+if [[ -n $DELAY ]]; then
+    printf "     (після %s сну система перейде в гібернацію)\n" "$DELAY"
+fi

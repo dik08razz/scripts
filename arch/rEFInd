@@ -1,40 +1,185 @@
 #!/bin/bash
 
-# Виконання скрипту для встановлення rEFInd та необхідних пакунків
-# Виконувати виключно в Root
+# =============================================================================
+# Встановлення rEFInd з підтримкою Secure Boot (shim + власні ключі MOK)
+#
+# Запуск:  sudo ~/scripts/arch/rEFInd
+#   - саме через sudo від звичайного користувача (не з root-сесії):
+#     пакунки з AUR збираються від імені $SUDO_USER, бо makepkg під root не працює.
+#
+# Що робить скрипт:
+#   1. Встановлює потрібні пакунки з офіційних репозиторіїв.
+#   2. Збирає та встановлює shim-signed з AUR (підписаний Microsoft shim).
+#   3. Встановлює rEFInd на ESP разом із shim і генерує власні ключі (--localkeys).
+#   4. Підписує всі ядра /boot/vmlinuz-* цими ключами.
+#   5. Додає pacman-хуки: підпис ядер після оновлень і перевстановлення rEFInd
+#      після оновлення пакунка refind.
+#   6. Ставить ключ у чергу на реєстрацію в MOK (mokutil --import).
+#
+# Після скрипта (вручну):
+#   - перезавантажитися → MokManager (синій екран) → "Enroll MOK" → ввести пароль;
+#   - переконатися, що rEFInd і система завантажуються;
+#   - лише тоді увімкнути Secure Boot в UEFI.
+# =============================================================================
 
-printf "Інсталяція пакунків...\n"
+# Зупинятися на будь-якій помилці, на невизначених змінних і помилках у конвеєрах,
+# щоб не лишити систему напівналаштованою
+set -euo pipefail
 
-pacman -Syu refind shim sbsigntools efibootmgr
+# --- Шляхи -------------------------------------------------------------------
+KEYDIR=/etc/refind.d/keys                        # сюди refind-install --localkeys кладе ключі
+KEY=$KEYDIR/refind_local.key                     # приватний ключ
+CRT=$KEYDIR/refind_local.crt                     # сертифікат (PEM) для sbsign
+CER=$KEYDIR/refind_local.cer                     # сертифікат (DER) для реєстрації в MOK
+SHIM=/usr/share/shim-signed/shimx64.efi          # shim з пакунка shim-signed
+SIGN_SCRIPT=/usr/local/bin/refind-sign-kernels   # допоміжний скрипт для підпису ядер
+HOOKDIR=/etc/pacman.d/hooks
 
-git clone https://aur.archlinux.org/preloader-signed.git
-cd preloader-signed
-makepkg -si --noconfirm
-cd ..
-rm -rf preloader-signed
+# --- Перевірки ---------------------------------------------------------------
 
-git clone https://aur.archlinux.org/shim-signed.git
-cd shim-signed
-makepkg -si --noconfirm
-cd ..
-rm -rf shim-signed
+# Потрібні права root (refind-install, pacman, запис на ESP)
+if [[ $EUID -ne 0 ]]; then
+    printf "Запустіть через sudo: sudo %s\n" "$0" >&2
+    exit 1
+fi
 
-printf "Інсталяція rEFInd...\n"
+# Потрібен звичайний користувач, від імені якого збиратимемо пакунки з AUR
+if [[ -z ${SUDO_USER:-} || $SUDO_USER == root ]]; then
+    printf "Запустіть через sudo від звичайного користувача, а не з root-сесії\n" >&2
+    exit 1
+fi
 
-refind-install --preloader /usr/share/preloader-signed/PreLoader.efi 
-refind-install --shim /usr/share/shim-signed/shimx64.efi --localkeys
+# rEFInd і shim працюють лише при завантаженні в режимі UEFI
+if [[ ! -d /sys/firmware/efi ]]; then
+    printf "Система завантажена не в режимі UEFI - rEFInd встановити не можна\n" >&2
+    exit 1
+fi
 
-sbsign --key /etc/refind.d/keys/refind_local.key --cert /etc/refind.d/keys/refind_local.crt --output /boot/vmlinuz-linux-zen /boot/vmlinuz-linux-zen
+# --- 1. Пакунки з офіційних репозиторіїв -------------------------------------
+# refind      - сам завантажувач і refind-install
+# sbsigntools - sbsign/sbverify для підпису EFI-файлів і ядер
+# efibootmgr  - створення запису в NVRAM (використовує refind-install)
+# mokutil     - реєстрація ключа в MOK
+# openssl     - генерація ключів для --localkeys
+# git, base-devel - збірка пакунків з AUR
+# --needed    - не перевстановлювати те, що вже є
+printf "\n==> 1. Встановлення пакунків...\n"
+pacman -Syu --needed --noconfirm refind sbsigntools efibootmgr mokutil openssl git base-devel
 
-## Автоматичне підписування ядра при оновленні через hook
-mkdir -p /etc/pacman.d/hooks
-cat << EOF > /etc/pacman.d/hooks/99-refind.hook
+# --- 2. shim-signed з AUR ----------------------------------------------------
+# Окремого пакунка "shim" в офіційних репозиторіях немає, підписаний Microsoft
+# shim береться з AUR. Збираємо у тимчасовій теці від імені звичайного
+# користувача, а встановлюємо готовий пакунок вже від root через pacman -U.
+printf "\n==> 2. shim-signed з AUR...\n"
+if pacman -Q shim-signed &>/dev/null; then
+    printf "    вже встановлено, пропускаю\n"
+else
+    builddir=$(sudo -u "$SUDO_USER" mktemp -d)
+    # Тимчасову теку прибираємо за будь-якого завершення скрипта
+    trap 'rm -rf "$builddir"' EXIT
+    sudo -u "$SUDO_USER" git clone https://aur.archlinux.org/shim-signed.git "$builddir/shim-signed"
+    # Збірка без -s/-i: залежностей для збірки shim-signed не потрібно,
+    # а встановлення робимо нижче від root
+    (cd "$builddir/shim-signed" && sudo -u "$SUDO_USER" makepkg --noconfirm)
+    pacman -U --noconfirm "$builddir"/shim-signed/shim-signed-*.pkg.tar.zst
+fi
+
+# Переконуємося, що shim на місці, перш ніж щось писати на ESP
+[[ -f $SHIM ]] || { printf "Не знайдено %s\n" "$SHIM" >&2; exit 1; }
+
+# --- 3. Встановлення rEFInd на ESP -------------------------------------------
+# --shim      - ланцюжок завантаження: UEFI → shim (підписаний Microsoft) → rEFInd
+# --localkeys - згенерувати власні ключі в $KEYDIR (або взяти наявні) і підписати
+#               ними rEFInd та його драйвери
+# --yes       - не ставити запитань
+# refind-install сам знаходить ESP, створює запис у NVRAM і генерує
+# /boot/refind_linux.conf з поточних параметрів ядра (/proc/cmdline)
+printf "\n==> 3. Встановлення rEFInd...\n"
+refind-install --shim "$SHIM" --localkeys --yes
+
+# Без ключів далі нічого не підпишемо
+for f in "$KEY" "$CRT" "$CER"; do
+    [[ -f $f ]] || { printf "Не знайдено %s - refind-install не створив ключі\n" "$f" >&2; exit 1; }
+done
+
+# --- 4. Скрипт підпису ядер --------------------------------------------------
+# Підписує всі /boot/vmlinuz-* (linux, linux-zen, linux-lts...), але лише ті,
+# що ще не підписані нашим ключем: повторний sbsign додав би зайвий підпис.
+printf "\n==> 4. Підпис ядер...\n"
+cat > "$SIGN_SCRIPT" << EOF
+#!/bin/bash
+# Підписує ядра в /boot ключем rEFInd для Secure Boot (створено скриптом rEFInd)
+for kernel in /boot/vmlinuz-*; do
+    [[ -f "\$kernel" ]] || continue
+    if sbverify --cert "$CRT" "\$kernel" &>/dev/null; then
+        echo "  вже підписано: \$kernel"
+    else
+        sbsign --key "$KEY" --cert "$CRT" --output "\$kernel" "\$kernel"
+        echo "  підписано: \$kernel"
+    fi
+done
+EOF
+chmod 755 "$SIGN_SCRIPT"
+"$SIGN_SCRIPT"
+
+# --- 5. pacman-хуки ----------------------------------------------------------
+printf "\n==> 5. pacman-хуки...\n"
+mkdir -p "$HOOKDIR"
+
+# Підпис ядер після встановлення або оновлення будь-якого ядра.
+# Тригер - файл vmlinuz у модулях ядра, як у хуку mkinitcpio. Номер 95 більший
+# за 90-mkinitcpio-install.hook, тож підпис відбувається вже після того,
+# як mkinitcpio скопіює нове ядро в /boot.
+cat > "$HOOKDIR/95-refind-sign-kernels.hook" << EOF
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Target = usr/lib/modules/*/vmlinuz
+
+[Action]
+Description = Підпис ядер для Secure Boot (rEFInd)...
+When = PostTransaction
+Exec = $SIGN_SCRIPT
+EOF
+
+# Оновлення пакунка refind не змінює файли на ESP - їх треба перевстановити
+# (і заново підписати нашими ключами), інакше на ESP лишиться стара версія.
+cat > "$HOOKDIR/96-refind-install.hook" << EOF
 [Trigger]
 Type = Package
 Operation = Upgrade
-Target = linux-zen
+Target = refind
+
 [Action]
-Description = Sign kernel for rEFInd...
+Description = Оновлення rEFInd на ESP...
 When = PostTransaction
-Exec = /usr/bin/sbsign --key /etc/refind.d/keys/refind_local.key --cert /etc/refind.d/keys/refind_local.crt --output /boot/vmlinuz-linux-zen /boot/vmlinuz-linux-zen
+Exec = /usr/bin/refind-install --shim $SHIM --localkeys --yes
+EOF
+printf "    створено %s/95-refind-sign-kernels.hook\n" "$HOOKDIR"
+printf "    створено %s/96-refind-install.hook\n" "$HOOKDIR"
+
+# --- 6. Реєстрація ключа в MOK -----------------------------------------------
+# shim довіряє нашим підписам лише після реєстрації сертифіката в MOK.
+# mokutil попросить одноразовий пароль - його треба буде ввести в MokManager
+# при наступному завантаженні.
+printf "\n==> 6. Реєстрація ключа в MOK...\n"
+if mokutil --test-key "$CER" 2>&1 | grep -q "is already enrolled"; then
+    printf "    ключ уже зареєстровано\n"
+else
+    printf "    Придумайте одноразовий пароль - він знадобиться в MokManager:\n"
+    mokutil --import "$CER"
+fi
+
+# --- Підсумок ----------------------------------------------------------------
+printf "\n==> Готово. Стан Secure Boot: %s\n" "$(mokutil --sb-state 2>&1)"
+cat << 'EOF'
+
+Далі:
+  1. Перезавантажтеся. З'явиться MokManager (синій екран):
+     "Enroll MOK" → "Continue" → "Yes" → пароль з кроку 6 → "Reboot".
+  2. Переконайтеся, що завантажується rEFInd, а з нього - система.
+     Параметри ядра для rEFInd: /boot/refind_linux.conf
+  3. Лише після цього увімкніть Secure Boot в налаштуваннях UEFI.
+  4. Перевірка: mokutil --sb-state  →  "SecureBoot enabled"
 EOF
